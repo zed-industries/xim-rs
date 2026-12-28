@@ -136,7 +136,10 @@ pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
                 };
             }
             // UTF-8 End
-            (Some(0x25), Some(0x40)) => {}
+            (Some(0x25), Some(0x40)) => {
+                // Text after the marker belongs to the same chunk and must be kept.
+                result.push_str(&encoding_rs::mem::decode_latin1(iter.as_slice()));
+            }
             // 94N
             (Some(0x24), Some(0x28)) => match iter.next() {
                 // JP
@@ -262,6 +265,13 @@ pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn utf8_keeps_trailing_ascii() {
+        // "việt" as libX11 encodes it.
+        const COMP: &[u8] = b"vi\x1b%G\xe1\xbb\x87\x1b%@t";
+        assert_eq!(crate::compound_text_to_utf8(COMP).unwrap(), "việt");
+    }
+
     #[test]
     fn korean() {
         const UTF8: &str = "가나다";
