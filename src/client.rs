@@ -12,6 +12,56 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+/// Decode XIM compound text, logging a warning and returning `None` on failure
+/// so malformed or unsupported sequences do not panic or tear down the XIM session.
+fn decode_compound_text(context: &str, bytes: &[u8]) -> Option<String> {
+    match xim_ctext::compound_text_to_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            log::warn!(
+                "Failed to decode XIM {} compound text ({} bytes): {}",
+                context,
+                bytes.len(),
+                err
+            );
+            None
+        }
+    }
+}
+
+/// Send `Request::SyncReply` for synchronous requests even when the handler fails.
+/// When both the handler and `SyncReply` fail, log the reply error and preserve the
+/// original handler error.
+fn finish_synchronous<C: ClientCore>(
+    client: &mut C,
+    input_method_id: u16,
+    input_context_id: u16,
+    synchronous: bool,
+    handler_result: Result<(), ClientError>,
+    context: &str,
+) -> Result<(), ClientError> {
+    if !synchronous {
+        return handler_result;
+    }
+
+    let sync_result = client.send_req(Request::SyncReply {
+        input_method_id,
+        input_context_id,
+    });
+    match (handler_result, sync_result) {
+        (Err(err), Err(sync_err)) => {
+            log::warn!(
+                "Failed to send XIM SyncReply for {} after handler error: {}",
+                context,
+                sync_err
+            );
+            Err(err)
+        }
+        (Err(err), _) => Err(err),
+        (Ok(()), sync_result) => sync_result,
+    }
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ClientError {
@@ -140,10 +190,11 @@ pub fn handle_request<C: ClientCore>(
             input_context_id,
             preedit_string,
         } => {
-            let preedit_string =
-                xim_ctext::compound_text_to_utf8(&preedit_string).expect("Encoding error");
-            handler.handle_reset_ic(client, input_method_id, input_context_id, &preedit_string);
-            Ok(())
+            let preedit_string = match decode_compound_text("ResetIcReply", &preedit_string) {
+                Some(text) => text,
+                None => return Ok(()),
+            };
+            handler.handle_reset_ic(client, input_method_id, input_context_id, &preedit_string)
         }
         Request::Error { code, detail, .. } => Err(ClientError::XimError(code, detail)),
         Request::ForwardEvent {
@@ -153,55 +204,91 @@ pub fn handle_request<C: ClientCore>(
             flag,
             ..
         } => {
-            handler.handle_forward_event(
+            let handler_result = handler.handle_forward_event(
                 client,
                 input_method_id,
                 input_context_id,
                 flag,
                 client.deserialize_event(&xev),
-            )?;
-
-            if flag.contains(ForwardEventFlag::SYNCHRONOUS) {
-                client.send_req(Request::SyncReply {
-                    input_method_id,
-                    input_context_id,
-                })?;
-            }
-
-            Ok(())
+            );
+            finish_synchronous(
+                client,
+                input_method_id,
+                input_context_id,
+                flag.contains(ForwardEventFlag::SYNCHRONOUS),
+                handler_result,
+                "ForwardEvent",
+            )
         }
         Request::Commit {
             input_method_id,
             input_context_id,
             data,
         } => match data {
-            CommitData::Keysym { keysym: _, .. } => {
+            CommitData::Keysym {
+                keysym: _,
+                syncronous,
+            } => {
                 log::warn!("Keysym commit is not supported");
-                Ok(())
+                finish_synchronous(
+                    client,
+                    input_method_id,
+                    input_context_id,
+                    syncronous,
+                    Ok(()),
+                    "Commit",
+                )
             }
             CommitData::Chars {
                 commited,
                 syncronous,
             } => {
-                handler.handle_commit(
+                let handler_result = match decode_compound_text("Commit", &commited) {
+                    Some(text) => {
+                        handler.handle_commit(client, input_method_id, input_context_id, &text)
+                    }
+                    None => Ok(()),
+                };
+                finish_synchronous(
                     client,
                     input_method_id,
                     input_context_id,
-                    &xim_ctext::compound_text_to_utf8(&commited).expect("Encoding Error"),
-                )?;
-
-                if syncronous {
-                    client.send_req(Request::SyncReply {
+                    syncronous,
+                    handler_result,
+                    "Commit",
+                )
+            }
+            CommitData::Both {
+                keysym: _,
+                commited,
+                syncronous,
+            } => {
+                if !commited.is_empty() {
+                    let handler_result = match decode_compound_text("Commit", &commited) {
+                        Some(text) => {
+                            handler.handle_commit(client, input_method_id, input_context_id, &text)
+                        }
+                        None => Ok(()),
+                    };
+                    finish_synchronous(
+                        client,
                         input_method_id,
                         input_context_id,
-                    })?;
+                        syncronous,
+                        handler_result,
+                        "Commit",
+                    )
+                } else {
+                    log::warn!("Both commit data without text is not supported");
+                    finish_synchronous(
+                        client,
+                        input_method_id,
+                        input_context_id,
+                        syncronous,
+                        Ok(()),
+                        "Commit",
+                    )
                 }
-
-                Ok(())
-            }
-            CommitData::Both { .. } => {
-                log::warn!("Both commit data is not supported");
-                Ok(())
             }
         },
         Request::Sync {
@@ -233,8 +320,10 @@ pub fn handle_request<C: ClientCore>(
             status,
             feedbacks,
         } => {
-            let preedit_string =
-                xim_ctext::compound_text_to_utf8(&preedit_string).expect("Encoding Error");
+            let preedit_string = match decode_compound_text("PreeditDraw", &preedit_string) {
+                Some(text) => text,
+                None => return Ok(()),
+            };
             handler.handle_preedit_draw(
                 client,
                 input_method_id,
@@ -603,5 +692,541 @@ pub trait ClientHandler<C: Client> {
         preedit_text: &str,
     ) -> Result<(), ClientError> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    const INPUT_METHOD_ID: u16 = 7;
+    const INPUT_CONTEXT_ID: u16 = 9;
+    const INVALID_UTF8_CTEXT: &[u8] = b"\x1b%G\xFF\xFE\x1b%@";
+    const INVALID_DESIGNATION_CTEXT: &[u8] = b"\x1b$(\xFF";
+
+    fn undecodable_samples() -> Vec<&'static [u8]> {
+        let samples = vec![INVALID_UTF8_CTEXT, INVALID_DESIGNATION_CTEXT];
+        for &sample in &samples {
+            assert!(
+                xim_ctext::compound_text_to_utf8(sample).is_err(),
+                "test sample must fail compound text decoding"
+            );
+        }
+        samples
+    }
+
+    fn commit_request(data: CommitData) -> Request {
+        Request::Commit {
+            input_method_id: INPUT_METHOD_ID,
+            input_context_id: INPUT_CONTEXT_ID,
+            data,
+        }
+    }
+
+    fn preedit_draw_request(preedit_string: &[u8]) -> Request {
+        Request::PreeditDraw {
+            input_method_id: INPUT_METHOD_ID,
+            input_context_id: INPUT_CONTEXT_ID,
+            caret: 0,
+            chg_first: 0,
+            chg_length: 0,
+            preedit_string: preedit_string.to_vec(),
+            status: PreeditDrawStatus::empty(),
+            feedbacks: Vec::new(),
+        }
+    }
+
+    fn reset_ic_request(preedit_string: &[u8]) -> Request {
+        Request::ResetIcReply {
+            input_method_id: INPUT_METHOD_ID,
+            input_context_id: INPUT_CONTEXT_ID,
+            preedit_string: preedit_string.to_vec(),
+        }
+    }
+
+    fn forward_event_request(flag: ForwardEventFlag) -> Request {
+        Request::ForwardEvent {
+            input_method_id: INPUT_METHOD_ID,
+            input_context_id: INPUT_CONTEXT_ID,
+            flag,
+            serial_number: 0,
+            xev: xim_parser::XEvent {
+                response_type: 0,
+                detail: 0,
+                sequence: 0,
+                time: 0,
+                root: 0,
+                event: 0,
+                child: 0,
+                root_x: 0,
+                root_y: 0,
+                event_x: 0,
+                event_y: 0,
+                state: 0,
+                same_screen: false,
+            },
+        }
+    }
+
+    fn sync_reply_request() -> Request {
+        Request::SyncReply {
+            input_method_id: INPUT_METHOD_ID,
+            input_context_id: INPUT_CONTEXT_ID,
+        }
+    }
+
+    fn assert_sync_reply(client: &MockClient, expected: bool) {
+        if expected {
+            assert_eq!(client.sent_requests, vec![sync_reply_request()]);
+        } else {
+            assert!(client.sent_requests.is_empty());
+        }
+    }
+
+    fn assert_invalid_reply(result: Result<(), ClientError>) {
+        match result {
+            Err(ClientError::InvalidReply) => {}
+            _ => panic!("expected InvalidReply"),
+        }
+    }
+
+    struct MockClient {
+        sent_requests: Vec<Request>,
+        fail_sync_reply: bool,
+        ic_attributes: AHashMap<AttributeName, u16>,
+        im_attributes: AHashMap<AttributeName, u16>,
+    }
+
+    impl MockClient {
+        fn new() -> Self {
+            Self {
+                sent_requests: Vec::new(),
+                fail_sync_reply: false,
+                ic_attributes: AHashMap::default(),
+                im_attributes: AHashMap::default(),
+            }
+        }
+    }
+
+    impl ClientCore for MockClient {
+        type XEvent = xim_parser::XEvent;
+
+        fn set_attrs(&mut self, _ic_attrs: Vec<Attr>, _im_attrs: Vec<Attr>) {}
+
+        fn ic_attributes(&self) -> &AHashMap<AttributeName, u16> {
+            &self.ic_attributes
+        }
+
+        fn im_attributes(&self) -> &AHashMap<AttributeName, u16> {
+            &self.im_attributes
+        }
+
+        fn serialize_event(&self, xev: &Self::XEvent) -> xim_parser::XEvent {
+            xev.clone()
+        }
+
+        fn deserialize_event(&self, xev: &xim_parser::XEvent) -> Self::XEvent {
+            xev.clone()
+        }
+
+        fn send_req(&mut self, req: Request) -> Result<(), ClientError> {
+            let is_sync_reply = matches!(req, Request::SyncReply { .. });
+            self.sent_requests.push(req);
+            if self.fail_sync_reply && is_sync_reply {
+                Err(ClientError::UnsupportedTransport)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct MockHandler {
+        commits: Vec<String>,
+        preedit_draws: Vec<String>,
+        reset_ic_calls: Vec<String>,
+        forward_event_calls: usize,
+        fail_commit: bool,
+        fail_forward_event: bool,
+        fail_reset_ic: bool,
+    }
+
+    impl ClientHandler<MockClient> for MockHandler {
+        fn handle_commit(
+            &mut self,
+            _client: &mut MockClient,
+            _input_method_id: u16,
+            _input_context_id: u16,
+            text: &str,
+        ) -> Result<(), ClientError> {
+            self.commits.push(text.into());
+            if self.fail_commit {
+                Err(ClientError::InvalidReply)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn handle_forward_event(
+            &mut self,
+            _client: &mut MockClient,
+            _input_method_id: u16,
+            _input_context_id: u16,
+            _flag: ForwardEventFlag,
+            _xev: xim_parser::XEvent,
+        ) -> Result<(), ClientError> {
+            self.forward_event_calls += 1;
+            if self.fail_forward_event {
+                Err(ClientError::InvalidReply)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn handle_preedit_draw(
+            &mut self,
+            _client: &mut MockClient,
+            _input_method_id: u16,
+            _input_context_id: u16,
+            _caret: i32,
+            _chg_first: i32,
+            _chg_len: i32,
+            _status: PreeditDrawStatus,
+            preedit_string: &str,
+            _feedbacks: Vec<Feedback>,
+        ) -> Result<(), ClientError> {
+            self.preedit_draws.push(preedit_string.into());
+            Ok(())
+        }
+
+        fn handle_reset_ic(
+            &mut self,
+            _client: &mut MockClient,
+            _input_method_id: u16,
+            _input_context_id: u16,
+            preedit_text: &str,
+        ) -> Result<(), ClientError> {
+            self.reset_ic_calls.push(preedit_text.into());
+            if self.fail_reset_ic {
+                Err(ClientError::InvalidReply)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn preedit_draw_skips_undecodable_ctext() {
+        for bytes in undecodable_samples() {
+            let mut client = MockClient::new();
+            let mut handler = MockHandler::default();
+
+            let result = handle_request(&mut client, &mut handler, preedit_draw_request(bytes));
+
+            assert!(result.is_ok());
+            assert!(handler.preedit_draws.is_empty());
+            assert_sync_reply(&client, false);
+        }
+    }
+
+    #[test]
+    fn reset_ic_reply_skips_undecodable_ctext() {
+        for bytes in undecodable_samples() {
+            let mut client = MockClient::new();
+            let mut handler = MockHandler::default();
+
+            let result = handle_request(&mut client, &mut handler, reset_ic_request(bytes));
+
+            assert!(result.is_ok());
+            assert!(handler.reset_ic_calls.is_empty());
+            assert_sync_reply(&client, false);
+        }
+    }
+
+    #[test]
+    fn synchronous_commit_skips_decode_error_and_sends_sync_reply() {
+        for bytes in undecodable_samples() {
+            let mut client = MockClient::new();
+            let mut handler = MockHandler::default();
+
+            let result = handle_request(
+                &mut client,
+                &mut handler,
+                commit_request(CommitData::Chars {
+                    commited: bytes.to_vec(),
+                    syncronous: true,
+                }),
+            );
+
+            assert!(result.is_ok());
+            assert!(handler.commits.is_empty());
+            assert_sync_reply(&client, true);
+        }
+    }
+
+    #[test]
+    fn asynchronous_commit_skips_decode_error_without_sync_reply() {
+        for bytes in undecodable_samples() {
+            let mut client = MockClient::new();
+            let mut handler = MockHandler::default();
+
+            let result = handle_request(
+                &mut client,
+                &mut handler,
+                commit_request(CommitData::Chars {
+                    commited: bytes.to_vec(),
+                    syncronous: false,
+                }),
+            );
+
+            assert!(result.is_ok());
+            assert!(handler.commits.is_empty());
+            assert_sync_reply(&client, false);
+        }
+    }
+
+    #[test]
+    fn synchronous_commit_sends_sync_reply_when_handler_fails() {
+        let mut client = MockClient::new();
+        let mut handler = MockHandler {
+            fail_commit: true,
+            ..MockHandler::default()
+        };
+        let text = "valid UTF-8";
+
+        let result = handle_request(
+            &mut client,
+            &mut handler,
+            commit_request(CommitData::Chars {
+                commited: xim_ctext::utf8_to_compound_text(text),
+                syncronous: true,
+            }),
+        );
+
+        assert_invalid_reply(result);
+        assert_eq!(handler.commits, vec![String::from(text)]);
+        assert_sync_reply(&client, true);
+    }
+
+    #[test]
+    fn keysym_commit_preserves_sync_reply_semantics() {
+        for &syncronous in &[false, true] {
+            let mut client = MockClient::new();
+            let mut handler = MockHandler::default();
+
+            let result = handle_request(
+                &mut client,
+                &mut handler,
+                commit_request(CommitData::Keysym {
+                    keysym: 1,
+                    syncronous,
+                }),
+            );
+
+            assert!(result.is_ok());
+            assert!(handler.commits.is_empty());
+            assert_sync_reply(&client, syncronous);
+        }
+    }
+
+    #[test]
+    fn reset_ic_reply_propagates_handler_error() {
+        let mut client = MockClient::new();
+        let mut handler = MockHandler {
+            fail_reset_ic: true,
+            ..MockHandler::default()
+        };
+        let text = "reset";
+        let encoded = xim_ctext::utf8_to_compound_text(text);
+
+        let result = handle_request(&mut client, &mut handler, reset_ic_request(&encoded));
+
+        assert_invalid_reply(result);
+        assert_eq!(handler.reset_ic_calls, vec![String::from(text)]);
+        assert_sync_reply(&client, false);
+    }
+
+    #[test]
+    fn synchronous_forward_event_replies_after_handler_error() {
+        let mut client = MockClient::new();
+        let mut handler = MockHandler {
+            fail_forward_event: true,
+            ..MockHandler::default()
+        };
+
+        let result = handle_request(
+            &mut client,
+            &mut handler,
+            forward_event_request(ForwardEventFlag::SYNCHRONOUS),
+        );
+
+        assert_invalid_reply(result);
+        assert_eq!(handler.forward_event_calls, 1);
+        assert_sync_reply(&client, true);
+    }
+
+    #[test]
+    fn non_synchronous_forward_event_does_not_reply() {
+        let mut client = MockClient::new();
+        let mut handler = MockHandler {
+            fail_forward_event: true,
+            ..MockHandler::default()
+        };
+
+        let result = handle_request(
+            &mut client,
+            &mut handler,
+            forward_event_request(ForwardEventFlag::empty()),
+        );
+
+        assert_invalid_reply(result);
+        assert_eq!(handler.forward_event_calls, 1);
+        assert_sync_reply(&client, false);
+    }
+
+    #[test]
+    fn both_commit_dispatches_valid_text_and_respects_synchronous() {
+        for &syncronous in &[false, true] {
+            let mut client = MockClient::new();
+            let mut handler = MockHandler::default();
+            let text = "both text";
+
+            let result = handle_request(
+                &mut client,
+                &mut handler,
+                commit_request(CommitData::Both {
+                    keysym: 1,
+                    commited: xim_ctext::utf8_to_compound_text(text),
+                    syncronous,
+                }),
+            );
+
+            assert!(result.is_ok());
+            assert_eq!(handler.commits, vec![String::from(text)]);
+            assert_sync_reply(&client, syncronous);
+        }
+    }
+
+    #[test]
+    fn both_commit_skips_undecodable_text_and_replies() {
+        for bytes in undecodable_samples() {
+            let mut client = MockClient::new();
+            let mut handler = MockHandler::default();
+
+            let result = handle_request(
+                &mut client,
+                &mut handler,
+                commit_request(CommitData::Both {
+                    keysym: 1,
+                    commited: bytes.to_vec(),
+                    syncronous: true,
+                }),
+            );
+
+            assert!(result.is_ok());
+            assert!(handler.commits.is_empty());
+            assert_sync_reply(&client, true);
+        }
+    }
+
+    #[test]
+    fn both_commit_without_text_still_replies() {
+        let mut client = MockClient::new();
+        let mut handler = MockHandler::default();
+
+        let result = handle_request(
+            &mut client,
+            &mut handler,
+            commit_request(CommitData::Both {
+                keysym: 1,
+                commited: Vec::new(),
+                syncronous: true,
+            }),
+        );
+
+        assert!(result.is_ok());
+        assert!(handler.commits.is_empty());
+        assert_sync_reply(&client, true);
+    }
+
+    #[test]
+    fn both_commit_handler_error_still_replies() {
+        let mut client = MockClient::new();
+        let mut handler = MockHandler {
+            fail_commit: true,
+            ..MockHandler::default()
+        };
+        let text = "both failure";
+
+        let result = handle_request(
+            &mut client,
+            &mut handler,
+            commit_request(CommitData::Both {
+                keysym: 1,
+                commited: xim_ctext::utf8_to_compound_text(text),
+                syncronous: true,
+            }),
+        );
+
+        assert_invalid_reply(result);
+        assert_eq!(handler.commits, vec![String::from(text)]);
+        assert_sync_reply(&client, true);
+    }
+
+    #[test]
+    fn double_error_preserves_handler_error() {
+        let mut client = MockClient {
+            fail_sync_reply: true,
+            ..MockClient::new()
+        };
+        let mut handler = MockHandler {
+            fail_commit: true,
+            ..MockHandler::default()
+        };
+        let text = "double failure";
+
+        let result = handle_request(
+            &mut client,
+            &mut handler,
+            commit_request(CommitData::Chars {
+                commited: xim_ctext::utf8_to_compound_text(text),
+                syncronous: true,
+            }),
+        );
+
+        assert_invalid_reply(result);
+        assert_eq!(handler.commits, vec![String::from(text)]);
+        assert_sync_reply(&client, true);
+    }
+
+    #[test]
+    fn valid_ctext_reaches_handlers_unchanged() {
+        let mut client = MockClient::new();
+        let mut handler = MockHandler::default();
+        let text = "Hello, XIM!";
+        let encoded = xim_ctext::utf8_to_compound_text(text);
+
+        let preedit_result =
+            handle_request(&mut client, &mut handler, preedit_draw_request(&encoded));
+        let commit_result = handle_request(
+            &mut client,
+            &mut handler,
+            commit_request(CommitData::Chars {
+                commited: encoded.clone(),
+                syncronous: false,
+            }),
+        );
+        let reset_result = handle_request(&mut client, &mut handler, reset_ic_request(&encoded));
+
+        assert!(preedit_result.is_ok());
+        assert!(commit_result.is_ok());
+        assert!(reset_result.is_ok());
+        assert_eq!(handler.preedit_draws, vec![String::from(text)]);
+        assert_eq!(handler.commits, vec![String::from(text)]);
+        assert_eq!(handler.reset_ic_calls, vec![String::from(text)]);
+        assert_sync_reply(&client, false);
     }
 }
