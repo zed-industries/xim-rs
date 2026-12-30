@@ -111,6 +111,137 @@ mod tests {
         write_to_vec(req);
     }
 
+    fn chars_wire(flag: u16, commited: &[u8]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&flag.to_ne_bytes());
+        wire.extend_from_slice(&(commited.len() as u16).to_ne_bytes());
+        wire.extend_from_slice(commited);
+        let padding = (4 - wire.len() % 4) % 4;
+        wire.resize(wire.len() + padding, 0);
+        wire
+    }
+
+    fn keysym_wire(flag: u16, keysym: u32) -> Vec<u8> {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&flag.to_ne_bytes());
+        wire.extend_from_slice(&[0, 0]);
+        wire.extend_from_slice(&keysym.to_ne_bytes());
+        wire
+    }
+
+    fn both_wire(flag: u16, keysym: u32, commited: &[u8]) -> Vec<u8> {
+        let mut wire = keysym_wire(flag, keysym);
+        wire.extend_from_slice(&(commited.len() as u16).to_ne_bytes());
+        wire.extend_from_slice(commited);
+        let padding = (4 - wire.len() % 4) % 4;
+        wire.resize(wire.len() + padding, 0);
+        wire
+    }
+
+    #[test]
+    fn commit_data_reads_all_six_wire_flags() {
+        let commited = b"abc";
+        let keysym = 0x1234_5678u32;
+        let cases = vec![
+            (
+                2u16,
+                chars_wire(2, commited),
+                CommitData::Chars {
+                    commited: commited.to_vec(),
+                    syncronous: false,
+                },
+            ),
+            (
+                3u16,
+                chars_wire(3, commited),
+                CommitData::Chars {
+                    commited: commited.to_vec(),
+                    syncronous: true,
+                },
+            ),
+            (
+                4u16,
+                keysym_wire(4, keysym),
+                CommitData::Keysym {
+                    keysym,
+                    syncronous: false,
+                },
+            ),
+            (
+                5u16,
+                keysym_wire(5, keysym),
+                CommitData::Keysym {
+                    keysym,
+                    syncronous: true,
+                },
+            ),
+            (
+                6u16,
+                both_wire(6, keysym, commited),
+                CommitData::Both {
+                    keysym,
+                    commited: commited.to_vec(),
+                    syncronous: false,
+                },
+            ),
+            (
+                7u16,
+                both_wire(7, keysym, commited),
+                CommitData::Both {
+                    keysym,
+                    commited: commited.to_vec(),
+                    syncronous: true,
+                },
+            ),
+        ];
+
+        for (flag, wire, expected) in cases {
+            let actual = CommitData::read(&mut Reader::new(&wire)).unwrap();
+            assert_eq!(actual, expected, "unexpected CommitData for flag {}", flag);
+        }
+    }
+
+    #[test]
+    fn commit_data_write_read_round_trips_all_six_variants() {
+        let commited = b"abc".to_vec();
+        let keysym = 0x1234_5678u32;
+        let variants = vec![
+            CommitData::Chars {
+                commited: commited.clone(),
+                syncronous: false,
+            },
+            CommitData::Chars {
+                commited: commited.clone(),
+                syncronous: true,
+            },
+            CommitData::Keysym {
+                keysym,
+                syncronous: false,
+            },
+            CommitData::Keysym {
+                keysym,
+                syncronous: true,
+            },
+            CommitData::Both {
+                keysym,
+                commited: commited.clone(),
+                syncronous: false,
+            },
+            CommitData::Both {
+                keysym,
+                commited,
+                syncronous: true,
+            },
+        ];
+
+        for expected in variants {
+            let mut wire = vec![0; expected.size()];
+            expected.write(&mut Writer::new(&mut wire));
+            let actual = CommitData::read(&mut Reader::new(&wire)).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
     fn set_event_mask() {
         let req = Request::SetEventMask {
