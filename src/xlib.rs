@@ -9,11 +9,10 @@ use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::{convert::TryInto, os::raw::c_long};
 
 use crate::{
     client::{handle_request, ClientCore, ClientError, ClientHandler},
-    Atoms,
+    client_message_frames, Atoms,
 };
 use x11_dl::xlib;
 use xim_parser::{AttributeName, Request, XimWrite};
@@ -313,8 +312,10 @@ impl<X: XlibRef> XlibClient<X> {
             }
             xlib::ClientMessage if e.client_message.window == self.client_window => {
                 if e.client_message.message_type == self.atoms.XIM_XCONNECT {
-                    let [im_window, major, minor, max, _]: [c_long; 5] =
-                        e.client_message.data.as_longs().try_into().unwrap();
+                    let im_window = e.client_message.data.get_long(0);
+                    let major = e.client_message.data.get_long(1);
+                    let minor = e.client_message.data.get_long(2);
+                    let max = e.client_message.data.get_long(3);
 
                     log::info!(
                         "XConnected server on {}, transport version: {}.{}, TRANSPORT_MAX: {}",
@@ -445,30 +446,31 @@ impl<X: XlibRef> XlibClient<X> {
         xim_parser::write(&req, &mut self.buf);
 
         if self.buf.len() < self.transport_max {
-            if self.buf.len() > 20 {
-                todo!("multi-CM");
-            }
-            self.buf.resize(20, 0);
-            let buf: [u8; 20] = self.buf.as_slice().try_into().unwrap();
-            let mut ev = xlib::XClientMessageEvent {
-                type_: xlib::ClientMessage,
-                display: self.display,
-                message_type: self.atoms.XIM_PROTOCOL,
-                data: buf.into(),
-                format: 8,
-                serial: 0,
-                send_event: xlib::True,
-                window: self.im_window,
-            }
-            .into();
-            unsafe {
-                (self.x.xlib().XSendEvent)(
-                    self.display,
-                    self.im_window,
-                    xlib::False,
-                    xlib::NoEventMask,
-                    &mut ev,
-                );
+            for (is_more, frame) in client_message_frames(self.buf.as_slice()) {
+                let mut ev = xlib::XClientMessageEvent {
+                    type_: xlib::ClientMessage,
+                    display: self.display,
+                    message_type: if is_more {
+                        self.atoms.XIM_MOREDATA
+                    } else {
+                        self.atoms.XIM_PROTOCOL
+                    },
+                    data: frame.into(),
+                    format: 8,
+                    serial: 0,
+                    send_event: xlib::True,
+                    window: self.im_window,
+                }
+                .into();
+                unsafe {
+                    (self.x.xlib().XSendEvent)(
+                        self.display,
+                        self.im_window,
+                        xlib::False,
+                        xlib::NoEventMask,
+                        &mut ev,
+                    );
+                }
             }
         } else {
             let name = alloc::format!("_XIM_DATA_{}\0", self.sequence);
