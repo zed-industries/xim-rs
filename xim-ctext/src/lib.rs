@@ -1,7 +1,7 @@
 //! A parser for the compound text encoding used by the X Input Method protocol.
 //!
-//! Currently only support utf8 mode. This is intended to be used as a building block for
-//! higher level libraries. See the [`xim`] crate for an example.
+//! This is intended to be used as a building block for higher level libraries. See the
+//! [`xim`] crate for an example.
 //!
 //! [xim]: https://crates.io/crates/xim
 
@@ -21,6 +21,7 @@ use core::fmt;
 #[cfg(feature = "std")]
 use std::io::{self, Write};
 
+const ESC: u8 = 0x1B;
 const UTF8_START: &[u8] = &[0x1B, 0x25, 0x47];
 const UTF8_END: &[u8] = &[0x1B, 0x25, 0x40];
 
@@ -98,170 +99,343 @@ impl fmt::Display for DecodeError {
     }
 }
 
-macro_rules! decode {
-    ($decoder:expr, $out:expr, $bytes:expr, $last:expr) => {
-        let mut _current_bytes: &[u8] = $bytes;
-        loop {
-            let (ret, nread, _) = $decoder.decode_to_string(_current_bytes, $out, $last);
+#[derive(Clone, Copy)]
+enum GlCharset {
+    Ascii,
+    JisRoman,
+    Gb2312,
+    JisX0208,
+    KsX1001,
+}
 
-            match ret {
-                encoding_rs::CoderResult::InputEmpty => break,
-                encoding_rs::CoderResult::OutputFull => {
-                    $out.reserve(
-                        $decoder
-                            .max_utf8_buffer_length($bytes.len())
-                            .unwrap_or_default(),
-                    );
-                    _current_bytes = &_current_bytes[nread..];
+#[derive(Clone, Copy)]
+enum GrCharset {
+    Latin1,
+    SingleByte(&'static encoding_rs::Encoding),
+    Gb2312,
+    JisX0208,
+    KsX1001,
+}
+
+/// Decode a single character sequence via `encoding_rs` with bounded growth,
+/// rejecting replacement errors or unconsumed bytes.
+fn decode_encoded(
+    encoding: &'static encoding_rs::Encoding,
+    bytes: &[u8],
+    output: &mut String,
+) -> Result<(), DecodeError> {
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut read_total = 0usize;
+    let mut had_errors = false;
+
+    loop {
+        let remaining = bytes
+            .get(read_total..)
+            .ok_or(DecodeError::InvalidEncoding)?;
+        let (result, read, errors) = decoder.decode_to_string(remaining, output, true);
+        had_errors |= errors;
+        read_total = read_total
+            .checked_add(read)
+            .ok_or(DecodeError::InvalidEncoding)?;
+
+        match result {
+            encoding_rs::CoderResult::InputEmpty => {
+                if had_errors || read_total != bytes.len() {
+                    return Err(DecodeError::InvalidEncoding);
+                }
+                return Ok(());
+            }
+            encoding_rs::CoderResult::OutputFull => {
+                let remaining_len = bytes
+                    .len()
+                    .checked_sub(read_total)
+                    .ok_or(DecodeError::InvalidEncoding)?;
+                let needed = match decoder.max_utf8_buffer_length(remaining_len) {
+                    Some(value) => value.max(1),
+                    None => return Err(DecodeError::InvalidEncoding),
+                };
+                let old_capacity = output.capacity();
+                let required_capacity = old_capacity
+                    .checked_add(needed)
+                    .and_then(|value| value.checked_add(1))
+                    .ok_or(DecodeError::InvalidEncoding)?;
+                let additional = required_capacity
+                    .checked_sub(output.len())
+                    .ok_or(DecodeError::InvalidEncoding)?;
+                output.reserve(additional);
+                if output.capacity() <= old_capacity {
+                    return Err(DecodeError::InvalidEncoding);
                 }
             }
         }
-    };
+    }
 }
 
-pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
-    let split: Vec<&[u8]> = bytes.split(|&b| b == 0x1b).collect();
+/// Decode a 94x94 GL double-byte character by validating `0x21..=0x7E` before setting the high bit.
+fn decode_gl_pair(
+    encoding: &'static encoding_rs::Encoding,
+    bytes: &[u8],
+    index: usize,
+    output: &mut String,
+) -> Result<usize, DecodeError> {
+    let first = *bytes.get(index).ok_or(DecodeError::InvalidEncoding)?;
+    if !matches!(first, 0x21..=0x7E) {
+        return Err(DecodeError::InvalidEncoding);
+    }
+    let second = *bytes.get(index + 1).ok_or(DecodeError::InvalidEncoding)?;
+    if !matches!(second, 0x21..=0x7E) {
+        return Err(DecodeError::InvalidEncoding);
+    }
 
-    let mut result = String::new();
+    decode_encoded(encoding, &[first | 0x80, second | 0x80], output)?;
+    Ok(index + 2)
+}
 
-    for chunk in split {
-        let mut iter = chunk.iter();
-        match (iter.next(), iter.next()) {
-            // UTF-8
-            (Some(0x25), Some(0x47)) => {
-                let left = iter.as_slice().to_vec();
-                match String::from_utf8(left) {
-                    Ok(out) => result.push_str(&out),
-                    Err(e) => return Err(DecodeError::from(e)),
+/// Decode a 94x94 GR double-byte character, rejecting `0xA0`, `0xFF`, and trailing odd bytes.
+fn decode_gr_pair(
+    encoding: &'static encoding_rs::Encoding,
+    bytes: &[u8],
+    index: usize,
+    output: &mut String,
+) -> Result<usize, DecodeError> {
+    let first = *bytes.get(index).ok_or(DecodeError::InvalidEncoding)?;
+    if !matches!(first, 0xA1..=0xFE) {
+        return Err(DecodeError::InvalidEncoding);
+    }
+    let second = *bytes.get(index + 1).ok_or(DecodeError::InvalidEncoding)?;
+    if !matches!(second, 0xA1..=0xFE) {
+        return Err(DecodeError::InvalidEncoding);
+    }
+
+    decode_encoded(encoding, &[first, second], output)?;
+    Ok(index + 2)
+}
+
+/// Decode a GL byte according to the active G0 charset; `0x20` is always ASCII space.
+fn decode_gl(
+    charset: GlCharset,
+    bytes: &[u8],
+    index: usize,
+    output: &mut String,
+) -> Result<usize, DecodeError> {
+    let first = *bytes.get(index).ok_or(DecodeError::InvalidEncoding)?;
+    if !matches!(first, 0x20..=0x7E) {
+        return Err(DecodeError::InvalidEncoding);
+    }
+    if first == 0x20 {
+        output.push(' ');
+        return Ok(index + 1);
+    }
+
+    match charset {
+        GlCharset::Ascii => {
+            output.push(char::from(first));
+            Ok(index + 1)
+        }
+        GlCharset::JisRoman => {
+            let decoded = match first {
+                0x5C => '\u{00A5}',
+                0x7E => '\u{203E}',
+                _ => char::from(first),
+            };
+            output.push(decoded);
+            Ok(index + 1)
+        }
+        GlCharset::Gb2312 => decode_gl_pair(encoding_rs::GB18030, bytes, index, output),
+        GlCharset::JisX0208 => decode_gl_pair(encoding_rs::EUC_JP, bytes, index, output),
+        GlCharset::KsX1001 => decode_gl_pair(encoding_rs::EUC_KR, bytes, index, output),
+    }
+}
+
+/// Decode a GR byte according to the active G1 charset.
+fn decode_gr(
+    charset: GrCharset,
+    bytes: &[u8],
+    index: usize,
+    output: &mut String,
+) -> Result<usize, DecodeError> {
+    let first = *bytes.get(index).ok_or(DecodeError::InvalidEncoding)?;
+    if !matches!(first, 0xA0..=0xFF) {
+        return Err(DecodeError::InvalidEncoding);
+    }
+
+    match charset {
+        GrCharset::Latin1 => {
+            output.push(char::from(first));
+            Ok(index + 1)
+        }
+        GrCharset::SingleByte(encoding) => {
+            decode_encoded(encoding, &[first], output)?;
+            Ok(index + 1)
+        }
+        GrCharset::Gb2312 => decode_gr_pair(encoding_rs::GB18030, bytes, index, output),
+        GrCharset::JisX0208 => decode_gr_pair(encoding_rs::EUC_JP, bytes, index, output),
+        GrCharset::KsX1001 => decode_gr_pair(encoding_rs::EUC_KR, bytes, index, output),
+    }
+}
+
+/// Decode a UTF-8 segment (`ESC % G ... ESC % @`) without resetting the surrounding GL/GR state.
+fn decode_utf8_segment(
+    bytes: &[u8],
+    index: usize,
+    output: &mut String,
+) -> Result<usize, DecodeError> {
+    let start = index + UTF8_START.len();
+    let terminator = bytes.get(start..).and_then(|tail| {
+        tail.windows(UTF8_END.len())
+            .position(|window| window == UTF8_END)
+            .and_then(|offset| start.checked_add(offset))
+    });
+    let content_end = match terminator {
+        Some(end) => end,
+        None => bytes.len(),
+    };
+    let content = bytes
+        .get(start..content_end)
+        .ok_or(DecodeError::InvalidEncoding)?;
+    let decoded = String::from_utf8(content.to_vec())?;
+
+    match terminator {
+        Some(end) => {
+            output.push_str(&decoded);
+            Ok(end + UTF8_END.len())
+        }
+        None => Err(DecodeError::InvalidEncoding),
+    }
+}
+
+/// Parse an ESC designation or UTF-8 mode sequence, updating only the targeted G0 or G1 state.
+fn parse_escape(
+    bytes: &[u8],
+    index: usize,
+    gl: &mut GlCharset,
+    gr: &mut GrCharset,
+    output: &mut String,
+) -> Result<usize, DecodeError> {
+    let second = *bytes.get(index + 1).ok_or(DecodeError::InvalidEncoding)?;
+    match second {
+        0x25 => {
+            let final_byte = *bytes.get(index + 2).ok_or(DecodeError::InvalidEncoding)?;
+            match final_byte {
+                0x47 => decode_utf8_segment(bytes, index, output),
+                0x40 => Err(DecodeError::InvalidEncoding),
+                0x2F => Err(DecodeError::UnsupportedEncoding),
+                _ => Err(DecodeError::UnsupportedEncoding),
+            }
+        }
+        0x28 => {
+            let final_byte = *bytes.get(index + 2).ok_or(DecodeError::InvalidEncoding)?;
+            match final_byte {
+                0x42 => *gl = GlCharset::Ascii,
+                0x4A => *gl = GlCharset::JisRoman,
+                _ => return Err(DecodeError::UnsupportedEncoding),
+            }
+            Ok(index + 3)
+        }
+        0x24 => {
+            let intermediate = *bytes.get(index + 2).ok_or(DecodeError::InvalidEncoding)?;
+            match intermediate {
+                0x41 => {
+                    *gl = GlCharset::Gb2312;
+                    return Ok(index + 3);
+                }
+                0x42 | 0x40 => {
+                    *gl = GlCharset::JisX0208;
+                    return Ok(index + 3);
+                }
+                0x28 | 0x29 => {}
+                _ => return Err(DecodeError::UnsupportedEncoding),
+            }
+            let final_byte = *bytes.get(index + 3).ok_or(DecodeError::InvalidEncoding)?;
+            if intermediate == 0x28 {
+                *gl = match final_byte {
+                    0x41 => GlCharset::Gb2312,
+                    0x42 => GlCharset::JisX0208,
+                    0x43 => GlCharset::KsX1001,
+                    _ => return Err(DecodeError::UnsupportedEncoding),
+                };
+            } else {
+                *gr = match final_byte {
+                    0x41 => GrCharset::Gb2312,
+                    0x42 => GrCharset::JisX0208,
+                    0x43 => GrCharset::KsX1001,
+                    _ => return Err(DecodeError::UnsupportedEncoding),
                 };
             }
-            // UTF-8 End
-            (Some(0x25), Some(0x40)) => {}
-            // 94N
-            (Some(0x24), Some(0x28)) => match iter.next() {
-                // JP
-                Some(0x42) => {
-                    let left = iter.as_slice();
-                    let mut decoder = encoding_rs::ISO_2022_JP.new_decoder_without_bom_handling();
-                    let mut out = String::new();
-                    decode!(decoder, &mut out, &[0x1B, 0x24, 0x42], false);
-                    decode!(decoder, &mut out, &left, true);
-
-                    result.push_str(&out);
-                }
-
-                // CN (GB2312)
-                Some(0x41) => {
-                    let left: Vec<u8> = iter.map(|&b| b + 0x80).collect();
-                    let (out, _) = encoding_rs::GBK.decode_without_bom_handling(&left);
-                    result.push_str(&out);
-                }
-
-                // KR (KS C 5601)
-                Some(0x43) => {
-                    let left: Vec<u8> = iter.map(|&b| b + 0x80).collect();
-                    let (out, _) = encoding_rs::EUC_KR.decode_with_bom_removal(&left);
-                    result.push_str(&out);
-                }
-                // Invalid encode
-                _ => return Err(DecodeError::InvalidEncoding),
-            },
-            // ISO-8859-1
-            (Some(0x2d), Some(0x41)) => {
-                let left = iter.as_slice();
-                let out = encoding_rs::mem::decode_latin1(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-2
-            (Some(0x2d), Some(0x42)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_2.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-3
-            (Some(0x2d), Some(0x43)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_3.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-4
-            (Some(0x2d), Some(0x44)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_4.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-7
-            (Some(0x2d), Some(0x46)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_7.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-6
-            (Some(0x2d), Some(0x47)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_6.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-8
-            (Some(0x2d), Some(0x48)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_8.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-5
-            (Some(0x2d), Some(0x4c)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_5.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-9
-            (Some(0x2d), Some(0x4d)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::WINDOWS_1254.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-10
-            (Some(0x2d), Some(0x56)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_10.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-13
-            (Some(0x2d), Some(0x59)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_13.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-14
-            (Some(0x2d), Some(0x5f)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_14.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-15
-            (Some(0x2d), Some(0x62)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_15.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // ISO-8859-16
-            (Some(0x2d), Some(0x66)) => {
-                let left = iter.as_slice();
-                let (out, _) = encoding_rs::ISO_8859_16.decode_without_bom_handling(left);
-                result.push_str(&out);
-            }
-            // defaults to ISO-8859-1
-            _ => {
-                let out = encoding_rs::mem::decode_latin1(chunk);
-                result.push_str(&out);
-            }
-        };
+            Ok(index + 4)
+        }
+        0x2D => {
+            let final_byte = *bytes.get(index + 2).ok_or(DecodeError::InvalidEncoding)?;
+            *gr = match final_byte {
+                0x41 => GrCharset::Latin1,
+                0x42 => GrCharset::SingleByte(encoding_rs::ISO_8859_2),
+                0x43 => GrCharset::SingleByte(encoding_rs::ISO_8859_3),
+                0x44 => GrCharset::SingleByte(encoding_rs::ISO_8859_4),
+                0x46 => GrCharset::SingleByte(encoding_rs::ISO_8859_7),
+                0x47 => GrCharset::SingleByte(encoding_rs::ISO_8859_6),
+                0x48 => GrCharset::SingleByte(encoding_rs::ISO_8859_8),
+                0x4C => GrCharset::SingleByte(encoding_rs::ISO_8859_5),
+                // `encoding_rs` does not export ISO_8859_9; WINDOWS_1254 is identical
+                // across the accepted GR range (0xA0..=0xFF).
+                0x4D => GrCharset::SingleByte(encoding_rs::WINDOWS_1254),
+                0x56 => GrCharset::SingleByte(encoding_rs::ISO_8859_10),
+                0x59 => GrCharset::SingleByte(encoding_rs::ISO_8859_13),
+                0x5F => GrCharset::SingleByte(encoding_rs::ISO_8859_14),
+                0x62 => GrCharset::SingleByte(encoding_rs::ISO_8859_15),
+                0x66 => GrCharset::SingleByte(encoding_rs::ISO_8859_16),
+                _ => return Err(DecodeError::UnsupportedEncoding),
+            };
+            Ok(index + 3)
+        }
+        _ => Err(DecodeError::UnsupportedEncoding),
     }
-    Ok(result)
+}
+
+/// Decode X11 Compound Text into UTF-8 while tracking independent G0 (GL) and G1 (GR) charsets.
+pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    if !bytes.contains(&ESC) {
+        if let Ok(text) = String::from_utf8(bytes.to_vec()) {
+            return Ok(text);
+        }
+    }
+
+    let mut output = String::with_capacity(bytes.len());
+    let mut gl = GlCharset::Ascii;
+    let mut gr = GrCharset::Latin1;
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        let byte = *bytes.get(index).ok_or(DecodeError::InvalidEncoding)?;
+        match byte {
+            ESC => {
+                index = parse_escape(bytes, index, &mut gl, &mut gr, &mut output)?;
+            }
+            0x20..=0x7E => {
+                index = decode_gl(gl, bytes, index, &mut output)?;
+            }
+            0xA0..=0xFF => {
+                index = decode_gr(gr, bytes, index, &mut output)?;
+            }
+            0x0E | 0x0F => return Err(DecodeError::UnsupportedEncoding),
+            0x00..=0x1F | 0x7F => {
+                output.push(char::from(byte));
+                index += 1;
+            }
+            _ => return Err(DecodeError::InvalidEncoding),
+        }
+    }
+
+    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
     #[test]
     fn korean() {
         const UTF8: &str = "가나다";
@@ -328,5 +502,264 @@ mod tests {
         const UTF8: &str = "ĄŁĽŚŠŤ";
         const COMP: &[u8] = &[0x1b, 0x2d, 0x42, 0xa1, 0xa3, 0xa5, 0xa6, 0xa9, 0xab];
         assert_eq!(crate::compound_text_to_utf8(COMP).unwrap(), UTF8);
+    }
+
+    #[test]
+    fn empty_ascii_and_bare_utf8() {
+        assert_eq!(crate::compound_text_to_utf8(b"").unwrap(), "");
+        assert_eq!(
+            crate::compound_text_to_utf8(b"plain ASCII\n").unwrap(),
+            "plain ASCII\n"
+        );
+        assert_eq!(crate::compound_text_to_utf8(b"(B)").unwrap(), "(B)");
+        assert_eq!(crate::compound_text_to_utf8(b"(J)").unwrap(), "(J)");
+        assert_eq!(
+            crate::compound_text_to_utf8("你好，世界".as_bytes()).unwrap(),
+            "你好，世界"
+        );
+        assert_eq!(crate::compound_text_to_utf8(b"caf\xE9").unwrap(), "café");
+        assert_eq!(crate::compound_text_to_utf8(&[0xFF]).unwrap(), "\u{00FF}");
+        for &byte in &[0x80, 0x9F] {
+            assert!(matches!(
+                crate::compound_text_to_utf8(&[byte]),
+                Err(crate::DecodeError::InvalidEncoding)
+            ));
+        }
+    }
+
+    #[test]
+    fn three_byte_g0_designations() {
+        const GB2312: &[u8] = &[0x1B, 0x24, 0x41, 0x56, 0x50, 0x4E, 0x44];
+        const JIS_B: &[u8] = &[0x1B, 0x24, 0x42, 0x45, 0x6C, 0x35, 0x7E];
+        const JIS_AT: &[u8] = &[0x1B, 0x24, 0x40, 0x45, 0x6C, 0x35, 0x7E];
+        assert_eq!(crate::compound_text_to_utf8(GB2312).unwrap(), "中文");
+        assert_eq!(crate::compound_text_to_utf8(JIS_B).unwrap(), "東京");
+        assert_eq!(crate::compound_text_to_utf8(JIS_AT).unwrap(), "東京");
+    }
+
+    #[test]
+    fn gl_spaces_in_multibyte_charsets() {
+        const GB2312: &[u8] = &[0x1B, 0x24, 0x28, 0x41, 0x56, 0x50, 0x20, 0x4E, 0x44];
+        const JIS: &[u8] = &[0x1B, 0x24, 0x28, 0x42, 0x45, 0x6C, 0x20, 0x35, 0x7E];
+        const KOREAN: &[u8] = &[0x1B, 0x24, 0x28, 0x43, 0x30, 0x21, 0x20, 0x33, 0x2A];
+        assert_eq!(crate::compound_text_to_utf8(GB2312).unwrap(), "中 文");
+        assert_eq!(crate::compound_text_to_utf8(JIS).unwrap(), "東 京");
+        assert_eq!(crate::compound_text_to_utf8(KOREAN).unwrap(), "가 나");
+    }
+
+    #[test]
+    fn gb2312_gl_and_gr() {
+        const GL: &[u8] = &[0x1B, 0x24, 0x28, 0x41, 0x56, 0x50, 0x4E, 0x44];
+        const GR: &[u8] = &[
+            0x1B, 0x24, 0x29, 0x41, 0xC4, 0xE3, 0xBA, 0xC3, 0xCA, 0xC0, 0xBD, 0xE7,
+        ];
+        assert_eq!(crate::compound_text_to_utf8(GL).unwrap(), "中文");
+        assert_eq!(crate::compound_text_to_utf8(GR).unwrap(), "你好世界");
+    }
+
+    #[test]
+    fn jis_gr() {
+        const COMP: &[u8] = &[0x1B, 0x24, 0x29, 0x42, 0xC5, 0xEC, 0xB5, 0xFE];
+        assert_eq!(crate::compound_text_to_utf8(COMP).unwrap(), "東京");
+    }
+
+    #[test]
+    fn korean_gl_and_gr() {
+        const GL: &[u8] = &[0x1B, 0x24, 0x28, 0x43, 0x30, 0x21, 0x33, 0x2A, 0x34, 0x59];
+        const GR: &[u8] = &[0x1B, 0x24, 0x29, 0x43, 0xB0, 0xA1, 0xB3, 0xAA, 0xB4, 0xD9];
+        assert_eq!(crate::compound_text_to_utf8(GL).unwrap(), "가나다");
+        assert_eq!(crate::compound_text_to_utf8(GR).unwrap(), "가나다");
+    }
+
+    #[test]
+    fn iso_8859_gr_sets() {
+        let cases: &[(&[u8], &str)] = &[
+            (&[0x1B, 0x2D, 0x41, b'c', b'a', b'f', 0xE9], "café"),
+            (&[0x1B, 0x2D, 0x42, 0xB1], "ą"),
+            (&[0x1B, 0x2D, 0x43, 0xD8], "Ĝ"),
+            (&[0x1B, 0x2D, 0x44, 0xAA], "Ē"),
+            (
+                &[0x1B, 0x2D, 0x4C, 0xBF, 0xE0, 0xD8, 0xD2, 0xD5, 0xE2],
+                "Привет",
+            ),
+            (&[0x1B, 0x2D, 0x47, 0xD3, 0xE4, 0xC7, 0xE5], "سلام"),
+            (&[0x1B, 0x2D, 0x46, 0xD9], "Ω"),
+            (&[0x1B, 0x2D, 0x48, 0xF9, 0xEC, 0xE5, 0xED], "שלום"),
+            (&[0x1B, 0x2D, 0x4D, 0xD0], "Ğ"),
+            (&[0x1B, 0x2D, 0x56, 0xA1], "Ą"),
+            (&[0x1B, 0x2D, 0x59, 0xC0], "Ą"),
+            (&[0x1B, 0x2D, 0x5F, 0xA1], "Ḃ"),
+            (&[0x1B, 0x2D, 0x62, 0xA4], "€"),
+            (&[0x1B, 0x2D, 0x66, 0xA4], "€"),
+        ];
+
+        for &(bytes, expected) in cases {
+            assert_eq!(crate::compound_text_to_utf8(bytes).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn mixed_multi_segment() {
+        const COMP: &[u8] = &[
+            b'A', 0x1B, 0x24, 0x29, 0x41, 0xD6, 0xD0, 0x1B, 0x28, 0x42, b'B', 0x1B, 0x25, 0x47,
+            0xE8, 0xAA, 0x9E, 0x1B, 0x25, 0x40, b'C',
+        ];
+        assert_eq!(crate::compound_text_to_utf8(COMP).unwrap(), "A中B語C");
+
+        // Text following ESC % @ must remain intact.
+        const VIET: &[u8] = &[
+            b'v', b'i', 0x1B, 0x25, 0x47, 0xE1, 0xBB, 0x87, 0x1B, 0x25, 0x40, b't',
+        ];
+        assert_eq!(crate::compound_text_to_utf8(VIET).unwrap(), "việt");
+
+        // Active GL charset before a UTF-8 segment is preserved after ESC % @.
+        const PRESERVED_G0: &[u8] = &[
+            0x1B, 0x24, 0x28, 0x42, 0x34, 0x41, 0x1B, 0x25, 0x47, 0xE1, 0xBA, 0xBF, 0x1B, 0x25,
+            0x40, 0x34, 0x41,
+        ];
+        assert_eq!(crate::compound_text_to_utf8(PRESERVED_G0).unwrap(), "漢ế漢");
+
+        // Mixed GB2312 + ESC ( B ASCII digits.
+        const DATE: &[u8] = &[
+            b'2', b'0', b'2', b'6', 0x1B, 0x24, 0x28, 0x41, 0x44, 0x6A, 0x1B, 0x28, 0x42, b'0',
+            b'7', 0x1B, 0x24, 0x28, 0x41, 0x54, 0x42, 0x1B, 0x28, 0x42, b'1', b'6', 0x1B, 0x24,
+            0x28, 0x41, 0x48, 0x55,
+        ];
+        assert_eq!(
+            crate::compound_text_to_utf8(DATE).unwrap(),
+            "2026年07月16日"
+        );
+    }
+
+    #[test]
+    fn gl_and_gr_switch_independently() {
+        assert_eq!(
+            crate::compound_text_to_utf8(&[b'A', 0xE9, 0x1B, 0x28, 0x42, b'B']).unwrap(),
+            "AéB"
+        );
+        const GR_WITH_ASCII: &[u8] = &[0x1B, 0x24, 0x29, 0x41, 0xD6, 0xD0, b'X', b'Y', 0xCE, 0xC4];
+        const GL_WITH_LATIN1: &[u8] = &[
+            0x1B, 0x24, 0x28, 0x41, 0x56, 0x50, 0x1B, 0x2D, 0x41, 0xE9, 0x4E, 0x44,
+        ];
+        assert_eq!(
+            crate::compound_text_to_utf8(GR_WITH_ASCII).unwrap(),
+            "中XY文"
+        );
+        assert_eq!(
+            crate::compound_text_to_utf8(GL_WITH_LATIN1).unwrap(),
+            "中é文"
+        );
+    }
+
+    #[test]
+    fn short_utf8_segments_are_errors() {
+        let cases: &[&[u8]] = &[b"\x1b%G", b"\x1b%Ga", b"\x1b%Gab"];
+        for &bytes in cases {
+            assert!(matches!(
+                crate::compound_text_to_utf8(bytes),
+                Err(crate::DecodeError::InvalidEncoding)
+            ));
+        }
+    }
+
+    #[test]
+    fn extended_segment_is_unsupported() {
+        assert!(matches!(
+            crate::compound_text_to_utf8(b"\x1b%/1\x80\x88test"),
+            Err(crate::DecodeError::UnsupportedEncoding)
+        ));
+    }
+
+    #[test]
+    fn truncated_escape_sequences_are_errors() {
+        let cases: &[&[u8]] = &[b"\x1b", b"\x1b$", b"\x1b$(", b"\x1b-"];
+        for &bytes in cases {
+            assert!(matches!(
+                crate::compound_text_to_utf8(bytes),
+                Err(crate::DecodeError::InvalidEncoding)
+            ));
+        }
+    }
+
+    #[test]
+    fn odd_cjk_bytes_are_errors() {
+        let cases: &[&[u8]] = &[
+            &[0x1B, 0x24, 0x28, 0x41, 0x56],
+            &[0x1B, 0x24, 0x29, 0x41, 0xD6],
+            &[0x1B, 0x24, 0x28, 0x42, 0x45],
+            &[0x1B, 0x24, 0x29, 0x42, 0xC5],
+            &[0x1B, 0x24, 0x28, 0x43, 0x30],
+            &[0x1B, 0x24, 0x29, 0x43, 0xB0],
+        ];
+        for &bytes in cases {
+            assert!(matches!(
+                crate::compound_text_to_utf8(bytes),
+                Err(crate::DecodeError::InvalidEncoding)
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_segment_is_utf8_error() {
+        assert!(matches!(
+            crate::compound_text_to_utf8(b"\x1b%G\xF0\x28\x8C\x28\x1b%@"),
+            Err(crate::DecodeError::Utf8Error(_))
+        ));
+        assert!(matches!(
+            crate::compound_text_to_utf8(b"\x1b%G\xFF"),
+            Err(crate::DecodeError::Utf8Error(_))
+        ));
+    }
+
+    #[test]
+    fn undefined_encoded_byte_is_an_error() {
+        assert!(matches!(
+            crate::compound_text_to_utf8(&[0x1B, 0x2D, 0x43, 0xA5]),
+            Err(crate::DecodeError::InvalidEncoding)
+        ));
+    }
+
+    #[test]
+    fn long_cjk_output_grows_buffer() {
+        let mut bytes = Vec::new();
+        let mut expected = String::new();
+        bytes.extend_from_slice(&[0x1B, 0x24, 0x28, 0x41]);
+        for _ in 0..64 {
+            bytes.extend_from_slice(&[0x56, 0x50]);
+            expected.push('中');
+        }
+
+        assert_eq!(crate::compound_text_to_utf8(&bytes).unwrap(), expected);
+    }
+
+    #[test]
+    fn arbitrary_short_inputs_do_not_panic() {
+        let mut state = 0x4D59_5DF4u32;
+        for len in 0..33usize {
+            for _ in 0..64 {
+                let mut bytes = Vec::with_capacity(len);
+                for _ in 0..len {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    bytes.push((state >> 24) as u8);
+                }
+                drop(crate::compound_text_to_utf8(&bytes));
+            }
+        }
+    }
+
+    #[test]
+    fn jis_roman_and_control_boundaries() {
+        assert_eq!(
+            crate::compound_text_to_utf8(&[0x1B, 0x28, 0x4A, 0x5C, 0x7E, b'\n', 0x7F]).unwrap(),
+            "\u{00A5}\u{203E}\n\u{007F}"
+        );
+        assert!(matches!(
+            crate::compound_text_to_utf8(&[0x1B, 0x28, 0x42, 0x80]),
+            Err(crate::DecodeError::InvalidEncoding)
+        ));
+        assert!(matches!(
+            crate::compound_text_to_utf8(&[0x1B, 0x28, 0x42, 0x0E]),
+            Err(crate::DecodeError::UnsupportedEncoding)
+        ));
     }
 }
